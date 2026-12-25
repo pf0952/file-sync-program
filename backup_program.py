@@ -328,27 +328,33 @@ class BackupWorker(threading.Thread):
 
     def remove_extras(self, files, dirs, failed):
         """Delete whatever is in the backup but not in the source, and fix names
-        whose upper/lower case changed. Folders the scan couldn't read are left alone."""
+        whose upper/lower case changed. Folders the scan couldn't read are left alone.
+        Returns the keys of source folders the backup already has."""
+        present = set()
         if "" in failed:
             self.error("Couldn't list the source, so nothing was deleted from the backup.")
-            return
+            return present
         if not files and not dirs:
             with os.scandir(self.dst_base) as it:
                 if any(e.name.lower() not in SKIP_DIRS for e in it):
                     # Most likely a drive that came up empty, not a real wipe.
                     self.error(f"{self.source} is empty, so nothing was deleted from the backup. "
                                "If you really emptied it, delete the backup yourself.")
-            return
-
-        self.status("Removing files that were deleted from the source")
+            return present
 
         def problem(exc):
             rel = (exc.filename or self.dst_base)[len(self.dst_base):].lstrip("\\/")
             self.error(f"Could not open {os.path.join(self.dest, rel)}: {exc.strerror or exc}")
 
+        tick = 0.0
         for root, subdirs, names in os.walk(self.dst_base, onerror=problem):
             if self.cancel.is_set():
-                return
+                return present
+            now = time.monotonic()
+            if now - tick > 0.25:
+                tick = now
+                self.status(f"Checking the backup for deleted files: {len(present):,} of "
+                            f"{len(dirs):,} folders checked, {self.files_deleted:,} deleted")
             here = root[len(self.dst_base):].lstrip("\\/")
             descend = []
             for name in subdirs:
@@ -358,6 +364,7 @@ class BackupWorker(threading.Thread):
                 if key not in dirs:
                     self.delete(os.path.join(here, name), is_dir=True)
                     continue
+                present.add(key)
                 name = self.fix_case(here, name, dirs[key])
                 if key not in failed:
                     descend.append(name)
@@ -369,6 +376,7 @@ class BackupWorker(threading.Thread):
                     self.delete(os.path.join(here, name))
                 else:
                     self.fix_case(here, name, files[key])
+        return present
 
     def fix_case(self, here, name, wanted_rel):
         wanted = os.path.basename(wanted_rel)
@@ -386,6 +394,7 @@ class BackupWorker(threading.Thread):
         path = os.path.join(self.dst_base, rel)
         try:
             if is_dir:
+                self.status(f"Deleting {os.path.join(self.dest, rel)}")
                 shutil.rmtree(path, onerror=force_remove)
             else:
                 try:
@@ -398,20 +407,30 @@ class BackupWorker(threading.Thread):
         self.files_deleted += 1
         self.log(f"  - {rel}{os.sep if is_dir else ''}")
 
-    def make_dirs(self, dirs):
-        """Create every source folder in the backup, empty ones included."""
-        for rel in dirs.values():
+    def make_dirs(self, dirs, present):
+        """Create the source folders the backup is missing, empty ones included.
+        Copying relies on this: it doesn't create folders itself."""
+        missing = [rel for key, rel in dirs.items() if key not in present]
+        if missing:
+            self.log(f"Creating {len(missing):,} missing folders.")
+        tick = 0.0
+        for n, rel in enumerate(missing, 1):
+            if self.cancel.is_set():
+                return
             try:
                 os.makedirs(os.path.join(self.dst_base, rel), exist_ok=True)
             except OSError as exc:
                 self.error(f"Could not create {os.path.join(self.dest, rel)}: {exc.strerror or exc}")
+            now = time.monotonic()
+            if now - tick > 0.25:
+                tick = now
+                self.status(f"Creating folders: {n:,} of {len(missing):,}")
 
     def copy_one(self, rel, count_bytes):
         # Write to a temp name and rename at the end, so a dropped connection
         # can't leave a half-written file that looks complete next time.
         src = os.path.join(self.src_base, rel)
         dst = os.path.join(self.dst_base, rel)
-        os.makedirs(os.path.dirname(dst), exist_ok=True)
         temp = dst + ".part"
 
         with open(src, "rb") as fin, open(temp, "wb") as fout:
@@ -519,10 +538,12 @@ class BackupWorker(threading.Thread):
             return
         jobs, total, files, dirs, failed = found
 
-        self.remove_extras(files, dirs, failed)
+        present = self.remove_extras(files, dirs, failed)
         if self.cancel.is_set():
             return
-        self.make_dirs(dirs)
+        self.make_dirs(dirs, present)
+        if self.cancel.is_set():
+            return
 
         if total:
             try:

@@ -72,9 +72,13 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
     assert not w.errors, w.errors
     assert snap(usb) == snap(src) == snap(net), (snap(src), snap(usb), snap(net))
 
-    # Nothing changed: nothing copied or deleted.
+    # Nothing changed: nothing copied, deleted, or re-created (slow on big exFAT drives).
+    made, real_makedirs = [], os.makedirs
+    os.makedirs = lambda *a, **k: made.append(a[0]) or real_makedirs(*a, **k)
     w = run((src, usb))
+    os.makedirs = real_makedirs
     assert (w.files_copied, w.files_deleted, w.errors) == (0, 0, []), (w.files_copied, w.files_deleted, w.errors)
+    assert len(made) <= 1, made     # only the backup folder itself
 
     # A source that comes up empty (drive not mounted properly) must not wipe the backup.
     blank = os.path.join(tmp, "blank")
