@@ -2,11 +2,14 @@
 
 import os
 import queue
+import shutil
 import stat
 import tempfile
 import threading
 import time
+from types import SimpleNamespace
 
+import backup_program
 from backup_program import BackupWorker
 
 
@@ -94,5 +97,21 @@ with tempfile.TemporaryDirectory(ignore_cleanup_errors=True) as tmp:
     # Backing up into a folder inside the source is refused.
     w = run((src, os.path.join(src, "inner")))
     assert w.errors and not os.path.exists(os.path.join(src, "inner"))
+
+    # Free space is counted in whole blocks: 5 tiny files need 5 MB on a drive with
+    # 1 MB blocks. Replacing files that are already there needs no extra space.
+    assert os.name != "nt" or backup_program.block_size(tmp) >= 512
+    real_block, real_usage = backup_program.block_size, shutil.disk_usage
+    backup_program.block_size = lambda path: 1024 ** 2
+    tiny, full = os.path.join(tmp, "tiny"), os.path.join(tmp, "full")
+    for free_mb, text, warns in ((4, "new", True), (0, "edited", False)):
+        shutil.disk_usage = lambda path: SimpleNamespace(free=free_mb * 1024 ** 2)
+        for i in range(5):
+            write(os.path.join(tiny, f"{i}.txt"), text)
+        w = run((tiny, full))
+        assert w.files_copied == 5 and snap(full) == snap(tiny)
+        assert any("5.0 MB needed" in e for e in w.errors) == warns, w.errors
+        assert len(w.errors) == warns, w.errors
+    backup_program.block_size, shutil.disk_usage = real_block, real_usage
 
 print("all mirror checks passed")

@@ -31,7 +31,7 @@ from tkinter import filedialog, messagebox, ttk
 from xml.sax.saxutils import escape
 
 APP_NAME = "Backup Program"
-VERSION = "2.0"
+VERSION = "2.0.1"
 TASK_NAME = APP_NAME
 
 DEFAULT_SOURCE = "Z:\\"
@@ -67,6 +67,21 @@ def nice_size(n):
         if abs(n) < 1024 or unit == "TB":
             return f"{n:.0f} {unit}" if unit == "B" else f"{n:.1f} {unit}"
         n /= 1024
+
+
+def block_size(path):
+    """The least space a file takes on this drive. Up to 1 MB or more on exFAT.
+    Returns 1 if Windows won't say, so sizes are then counted as they are."""
+    try:
+        import ctypes
+        root = os.path.splitdrive(os.path.abspath(path))[0] + "\\"
+        sectors, sector_size, free, clusters = (ctypes.c_ulong() for _ in range(4))
+        ok = ctypes.windll.kernel32.GetDiskFreeSpaceW(
+            ctypes.c_wchar_p(root), ctypes.byref(sectors), ctypes.byref(sector_size),
+            ctypes.byref(free), ctypes.byref(clusters))
+    except (ImportError, AttributeError):
+        return 1
+    return (sectors.value * sector_size.value if ok else 0) or 1
 
 
 def app_dir():
@@ -224,6 +239,8 @@ class BackupWorker(threading.Thread):
         self.cancel = cancel_event
         self.source = self.dest = self.src_base = self.dst_base = ""
         self.prefix = ""
+        self.block = 1
+        self.space_needed = 0
 
         self.files_copied = 0
         self.files_skipped = 0
@@ -254,6 +271,10 @@ class BackupWorker(threading.Thread):
         self.error(f"Lost connection to {self.source}. The drive may have been disconnected.")
         return True
 
+    def on_disk(self, size):
+        """Space a file of this size takes in the backup: whole blocks only."""
+        return -(-size // self.block) * self.block
+
     def out_of_date(self, rel, src_stat):
         try:
             dst_stat = os.stat(os.path.join(self.dst_base, rel))
@@ -263,10 +284,14 @@ class BackupWorker(threading.Thread):
             self.error(f"Could not check {os.path.join(self.dest, rel)}: {exc.strerror or exc}")
             return True
 
-        if stat.S_ISDIR(dst_stat.st_mode) or src_stat.st_size != dst_stat.st_size:
+        if stat.S_ISDIR(dst_stat.st_mode):
             return True
         # Either direction counts: a restored older file is still a change.
-        return abs(src_stat.st_mtime - dst_stat.st_mtime) > TIME_SLOP
+        if (src_stat.st_size == dst_stat.st_size
+                and abs(src_stat.st_mtime - dst_stat.st_mtime) <= TIME_SLOP):
+            return False
+        self.space_needed -= self.on_disk(dst_stat.st_size)     # the old copy gets replaced
+        return True
 
     def scan(self):
         """List the source and work out what needs copying. Returns None if stopped."""
@@ -314,6 +339,7 @@ class BackupWorker(threading.Thread):
                 if self.out_of_date(rel, info):
                     jobs.append((rel, info.st_size))
                     total += info.st_size
+                    self.space_needed += self.on_disk(info.st_size)
                 else:
                     self.files_skipped += 1
 
@@ -533,6 +559,8 @@ class BackupWorker(threading.Thread):
             self.error(f"Can't create {self.dest}: {exc.strerror or exc}")
             return
 
+        self.block = block_size(self.dest)
+        self.space_needed = 0
         found = self.scan()
         if found is None:
             return
@@ -548,9 +576,10 @@ class BackupWorker(threading.Thread):
         if total:
             try:
                 free = shutil.disk_usage(self.dest).free
-                if free < total:
-                    self.error(f"Only {nice_size(free)} free but {nice_size(total)} "
-                               "needed. Copying until the drive fills up.")
+                if free < self.space_needed:
+                    self.error(f"Only {nice_size(free)} free but {nice_size(self.space_needed)} "
+                               f"needed (this drive uses at least {nice_size(self.block)} per file). "
+                               "Copying until the drive fills up.")
             except OSError:
                 pass
 
